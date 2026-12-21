@@ -109,12 +109,14 @@ the archive and drag its contents into the game folder. Which one to pick:
 
 Use one method per plugin. The loaders themselves can be combined: Special K loads Lunar Tear or `.asi`
 files as plug-ins, and Ultimate ASI Loader works next to Lunar Tear as long as their file names differ.
+On Linux and Steam Deck every method also needs a launch option, see
+[Linux and Steam Deck](#linux-and-steam-deck).
 Extract the archives into the game folder, the one with
 `NieR Replicant ver.1.22474487139.exe` (in Steam: Manage → Browse local files; usually
 `C:\Program Files (x86)\Steam\steamapps\common\NieR Replicant ver.1.22474487139`).
 
 - **Standalone:** extract `*-Standalone.zip` into the game folder; the game loads these DLLs by itself. On
-  Steam Deck or Proton add `WINEDLLOVERRIDES="dinput8,xinput9_1_0=n,b" %command%` to the launch options.
+  Linux and Steam Deck this needs a launch option, see [Linux and Steam Deck](#linux-and-steam-deck).
 
   ```
   NieR Replicant ver.1.22474487139\
@@ -191,6 +193,34 @@ Extract the archives into the game folder, the one with
 For the translation, choose English as the text language in the game settings: the translation takes
 the English slot. To remove the mods, delete the extracted files; the game files are not changed.
 
+### Linux and Steam Deck
+
+Proton (Wine) loads its own built-in libraries instead of same-named DLLs from the game folder, so the
+mods' DLLs have to be allowed in the game's launch options. In Steam open **Properties → General →
+Launch Options** (on Steam Deck: ⚙ on the game page → **Properties**) and enter the line for your method:
+
+| Method | Launch options |
+|---|---|
+| Standalone: translation | `WINEDLLOVERRIDES="dinput8=n,b" %command%` |
+| Standalone: graphics | `WINEDLLOVERRIDES="xinput9_1_0=n,b" %command%` |
+| Standalone: translation and graphics | `WINEDLLOVERRIDES="dinput8,xinput9_1_0=n,b" %command%` |
+| Lunar Tear named `dxgi.dll` | `WINEDLLOVERRIDES="dxgi=n,b" %command%` |
+| ASI: Ultimate ASI Loader named `winmm.dll` | `WINEDLLOVERRIDES="winmm=n,b" %command%` |
+
+- With Lunar Tear and ASI only the loader's own name is needed: it loads the mods from `LunarTear/mods`
+  and the `.asi` files itself. If the loader file has another name, such as `d3d11.dll` or `dinput8.dll`,
+  enter that name without `.dll`.
+- Separate several names with commas. For example, the Standalone translation with the Lunar Tear
+  graphics: `WINEDLLOVERRIDES="dinput8,dxgi=n,b" %command%`.
+- Install Special K locally on Linux: its DLL lies in the game folder as `d3d11.dll` or `dxgi.dll`, and
+  that name goes into the launch options the same way.
+- Manage → Browse local files opens the game folder here too. It is usually
+  `~/.local/share/Steam/steamapps/common/NieR Replicant ver.1.22474487139`.
+
+After the first start the plugin's log (`NierReplicantUA.log`, `NierReplicantGFX.log`) appears next to
+its DLL. No log means the game did not load the DLL: check that the names in the launch options match
+the file names in the game folder.
+
 ## If something is wrong
 
 Each plugin writes a log next to its DLL or `.asi` (`NierReplicantUA.log`, `NierReplicantGFX.log`). No log
@@ -204,6 +234,8 @@ means the plugin was not loaded: check the file layout above.
 - **Other archive mods stopped working.** Standalone and ASI give the game their own archive index, so
   mods that replace game files through Lunar Tear archives do not combine with them; install everything
   through Lunar Tear.
+- **No log on Linux or Steam Deck.** Proton did not load the DLL: the names in `WINEDLLOVERRIDES` must
+  match the DLL names in the game folder (see [Linux and Steam Deck](#linux-and-steam-deck)).
 - **No log, the plugin is not loaded.** Windows may block files downloaded from the internet. Open the
   properties of the DLL or `.asi` (and of Lunar Tear, Special K or the ASI loader, if you use them); if the
   General tab says the file came from another computer, tick Unblock and press OK. Unblocking the archive

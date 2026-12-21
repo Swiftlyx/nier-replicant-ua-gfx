@@ -134,6 +134,9 @@
 ASI Loader працює поруч із Lunar Tear, якщо в них різні назви файлів. Головне, щоб кожна DLL мала свою
 вільну назву.
 
+На Linux і Steam Deck для будь-якого способу потрібен ще параметр запуску гри, див.
+[Linux і Steam Deck](#linux-і-steam-deck).
+
 Усі архіви розпаковуються в теку гри, де лежить `NieR Replicant ver.1.22474487139.exe`. У Steam її відкриває
 пункт контекстного меню гри **Керування → Переглянути локальні файли** (Manage → Browse local files).
 Зазвичай це `C:\Program Files (x86)\Steam\steamapps\common\NieR Replicant ver.1.22474487139`.
@@ -156,8 +159,8 @@ ASI Loader працює поруч із Lunar Tear, якщо в них різн�
       └─ info_uk.arc               переклад
    ```
 
-Гра сама завантажує DLL з такими назвами зі своєї теки. У Steam Deck або Proton для цього додайте в
-параметри запуску гри `WINEDLLOVERRIDES="dinput8,xinput9_1_0=n,b" %command%`.
+Гра сама завантажує DLL з такими назвами зі своєї теки. На Linux і Steam Deck для цього потрібен параметр
+запуску, див. [Linux і Steam Deck](#linux-і-steam-deck).
 
 ### Lunar Tear
 
@@ -292,6 +295,34 @@ NieR Replicant ver.1.22474487139\
    Раннє завантаження (Early) обов'язкове для перекладу: плагін має змінити гру раніше, ніж вона прочитає
    текст.
 
+### Linux і Steam Deck
+
+Proton (Wine) завантажує власні вбудовані бібліотеки замість однойменних DLL з теки гри, тож DLL модів
+треба дозволити в параметрах запуску гри. У Steam відкрийте **Властивості → Загальні → Параметри запуску**
+(на Steam Deck — ⚙ на сторінці гри → **Властивості**) і впишіть рядок для свого способу:
+
+| Спосіб | Параметри запуску |
+|---|---|
+| Standalone: переклад | `WINEDLLOVERRIDES="dinput8=n,b" %command%` |
+| Standalone: графіка | `WINEDLLOVERRIDES="xinput9_1_0=n,b" %command%` |
+| Standalone: переклад і графіка | `WINEDLLOVERRIDES="dinput8,xinput9_1_0=n,b" %command%` |
+| Lunar Tear під назвою `dxgi.dll` | `WINEDLLOVERRIDES="dxgi=n,b" %command%` |
+| ASI: Ultimate ASI Loader під назвою `winmm.dll` | `WINEDLLOVERRIDES="winmm=n,b" %command%` |
+
+- Для Lunar Tear і ASI потрібна лише назва самого завантажувача: моди з `LunarTear/mods` і файли `.asi` він
+  підхоплює сам. Якщо файл завантажувача названо інакше, наприклад `d3d11.dll` чи `dinput8.dll`, впишіть
+  цю назву без `.dll`.
+- Кілька назв пишуться через кому. Наприклад, переклад через Standalone і графіка через Lunar Tear:
+  `WINEDLLOVERRIDES="dinput8,dxgi=n,b" %command%`.
+- Special K на Linux ставте локально: його DLL лежить у теці гри як `d3d11.dll` чи `dxgi.dll`, і цю назву
+  так само вписують у параметри запуску.
+- Теку гри відкриває той самий пункт **Керування → Переглянути локальні файли**. Зазвичай це
+  `~/.local/share/Steam/steamapps/common/NieR Replicant ver.1.22474487139`.
+
+Після першого запуску поруч із DLL плагіна має з'явитися його лог (`NierReplicantUA.log`,
+`NierReplicantGFX.log`). Якщо лога немає, гра не завантажила DLL: перевірте, чи назви в параметрах запуску
+збігаються з назвами файлів у теці гри.
+
 ### Після встановлення
 
 Щоб увімкнути переклад, оберіть у налаштуваннях гри мову тексту English. Переклад займає її місце,
@@ -341,6 +372,8 @@ shader   replaced: gen_ssao_mask_default_c -> NierReplicantGFX AO
 - **Інші моди перестали працювати.** Варіанти Standalone і ASI підставляють грі власний індекс
   архівів (`info_uk.arc`), тож моди, які теж підміняють файли гри через архіви Lunar Tear, разом із ними не
   працюватимуть. Ставте все разом через Lunar Tear.
+- **На Linux чи Steam Deck лога немає.** Proton не завантажив DLL: назви в `WINEDLLOVERRIDES` мають
+  збігатися з назвами DLL у теці гри (див. [Linux і Steam Deck](#linux-і-steam-deck)).
 - **Плагін не завантажується, лога немає.** Windows може заблокувати файли, завантажені з інтернету.
   Відкрийте властивості DLL чи `.asi` (а також Lunar Tear, Special K чи ASI Loader, якщо ставите їх): якщо
   внизу вкладки «Загальні» написано, що файл отримано з іншого комп'ютера, поставте позначку
