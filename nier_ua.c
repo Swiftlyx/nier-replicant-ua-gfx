@@ -21,6 +21,13 @@
  *   pickup   "Obtained <item>": the item name is formatted straight into the 128-byte message buffer
  *            instead of a 32-byte temporary.
  *   talker   The talker_name.tnd loader keeps speaker names longer than 31 bytes.
+ *   widgets  Text node buffer sizes come from the widget data (ui/widget_param): exe+0x8CC80 sums them
+ *            for the widget's text pool (cached at +0x54 of the widget's param object, negative until
+ *            then), and a node takes at most size - 1 bytes. The speaker name (name_txt of the talk
+ *            window and both radio windows) and the save/load difficulty header (difficulty_title_txt)
+ *            hold 32 bytes. A jump at the entry of exe+0x8CC80 raises these nodes to 64 bytes in the
+ *            loaded data before their first sum, so the pool and the node buffers get the new size.
+ *            The function calls itself for child widgets, such as the talk window's name widget.
  *   words    A Word Edit line in the magic and weapon lists is built from word A, word B and the target
  *            name in the order of a per-language table (exe+0xB90DF0, three int32 per language index:
  *            0 = A, 1 = B, 2 = target). The English row (index 2), which the translation uses, becomes
@@ -67,6 +74,12 @@
 #define R_TALKER   0x08
 #define R_INDEX    0x10
 #define R_WORDS    0x20
+#define R_WIDGETS  0x40
+
+#define WIDGET_SUM  0x8CC80u   /* text pool size of a widget and its children */
+#define WIDGET_ROOT 0x18u      /* param object: loaded widget data */
+#define WIDGET_POOL 0x54u      /* param object: text pool size, negative until summed */
+#define WIDGET_NODE 64         /* bytes for the nodes in WIDGET_NODES */
 
 static int g_name_first = 1;   /* [WordEdit] NameFirst */
 
@@ -96,6 +109,12 @@ static const Site TALKER_SITES[] = {
     {0xD68F3, "41b91f000000418d5101488d8d703f0000e82f3e86004c8d85703f0000",
      "eb1b909090909090909090909090909090909090909090909090909090"},
 };
+
+static const Site WIDGET_SITES[] = {
+    /* mov [rsp+0x18], rbx; push rdi; push r14; push r15; sub rsp, 0x30; mov ebx, [rdx+0x54]; jmp written by apply_widgets() */
+    {WIDGET_SUM, "48895c241857415641574883ec308b5a54", NULL},
+};
+static const char *const WIDGET_NODES[] = {"name_txt", "difficulty_title_txt"};
 
 static const Site WORDS_SITES[] = {
     {0xB90E08, "000000000100000002000000", "020000000000000001000000"},   /* English row: A, B, target -> target, A, B */
@@ -246,6 +265,103 @@ static int apply_index(uint8_t *base)
     return write_bytes(base + INDEX_LEA, call, sizeof call);
 }
 
+/* ------------------------------------------------------------------ widgets */
+
+static volatile LONG g_widget_logs;
+
+/* Target of the 32-bit offset at `field`, relative to `field`; NULL for 0, as the game reads them. */
+static uint8_t *rel_target(uint8_t *field)
+{
+    int32_t d;
+    memcpy(&d, field, 4);
+    return d ? field + d : NULL;
+}
+
+static int writable(void *p)
+{
+    const DWORD rw = PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+    MEMORY_BASIC_INFORMATION mbi;
+    return VirtualQuery(p, &mbi, sizeof mbi) && mbi.State == MEM_COMMIT && (mbi.Protect & rw) &&
+           !(mbi.Protect & PAGE_GUARD);
+}
+
+/*
+ * Called at the entry of exe+0x8CC80 with the widget's param object: before its first sum the nodes named
+ * in WIDGET_NODES get WIDGET_NODE bytes. Widget data: [root+0x24] records of 0x1c bytes at [root+0x28],
+ * each {u32 hash, rel name, -1, u32 n, rel names, u32 n, rel sizes}; a name entry is {u32 hash, rel string},
+ * a size entry {u16 bytes, u8 id, u8 pad}. The relative offsets count from their own field.
+ */
+static void widget_sizes(uint8_t *param)
+{
+    uint8_t *root, *records;
+    int32_t n, i, k;
+    size_t j;
+    if (*(int32_t *)(param + WIDGET_POOL) >= 0)
+        return;
+    root = *(uint8_t **)(param + WIDGET_ROOT);
+    if (!root || !(records = rel_target(root + 0x28)))
+        return;
+    n = *(int32_t *)(root + 0x24);
+    for (i = 0; i < n; i++) {
+        uint8_t *rec = records + 0x1c * (size_t)i;
+        uint8_t *names = rel_target(rec + 0x10), *sizes = rel_target(rec + 0x18);
+        int32_t count = *(int32_t *)(rec + 0x0C);
+        if (!names || !sizes || count <= 0 || count > 64 || count != *(int32_t *)(rec + 0x14))
+            continue;
+        for (k = 0; k < count; k++) {
+            const char *name = (const char *)rel_target(names + 8 * (size_t)k + 4);
+            uint16_t *size = (uint16_t *)(sizes + 4 * (size_t)k);
+            if (!name || *size >= WIDGET_NODE)
+                continue;
+            for (j = 0; j < sizeof WIDGET_NODES / sizeof WIDGET_NODES[0]; j++) {
+                if (strcmp(name, WIDGET_NODES[j]) != 0 || !writable(size))
+                    continue;
+                if (InterlockedIncrement(&g_widget_logs) <= 8)
+                    log_line("widgets  %s: %u -> %d bytes at %u ms", name, *size, WIDGET_NODE, ms_since_start());
+                *size = WIDGET_NODE;
+            }
+        }
+    }
+}
+
+/*
+ * Jump at exe+0x8CC80 (rcx = widget manager, rdx = param object; rsp is 8 mod 16 on entry) to a stub that
+ * keeps rcx and rdx, calls widget_sizes(rdx), runs the replaced mov [rsp+0x18], rbx and jumps on to
+ * exe+0x8CC85. The function reads no other register, so the volatile ones are free there.
+ */
+static int apply_widgets(uint8_t *base)
+{
+    uint8_t *stub = alloc_near(base), *p, jmp[5];
+    void *fn = (void *)widget_sizes, *back = base + WIDGET_SUM + 5;
+    int32_t d;
+    if (!stub)
+        return 0;
+    p = stub;
+    p += unhex("51524883ec28488bca", p, 9);      /* push rcx; push rdx; sub rsp, 0x28; mov rcx, rdx */
+    *p++ = 0xFF;                                 /* call [stub+0x40] */
+    *p++ = 0x15;
+    if (!rel32(p + 4, stub + 0x40, &d))
+        return 0;
+    memcpy(p, &d, 4);
+    p += 4;
+    p += unhex("4883c4285a59", p, 6);            /* add rsp, 0x28; pop rdx; pop rcx */
+    p += unhex("48895c2418", p, 5);              /* mov [rsp+0x18], rbx */
+    *p++ = 0xFF;                                 /* jmp [stub+0x48] */
+    *p++ = 0x25;
+    if (!rel32(p + 4, stub + 0x48, &d))
+        return 0;
+    memcpy(p, &d, 4);
+    memcpy(stub + 0x40, &fn, sizeof fn);
+    memcpy(stub + 0x48, &back, sizeof back);
+    FlushInstructionCache(GetCurrentProcess(), stub, 0x50);
+
+    jmp[0] = 0xE9;
+    if (!rel32(base + WIDGET_SUM + 5, stub, &d))
+        return 0;
+    memcpy(jmp + 1, &d, 4);
+    return write_bytes(base + WIDGET_SUM, jmp, sizeof jmp);
+}
+
 /* ------------------------------------------------------------------ entry points */
 
 /* Patches the game image at `base`; `game_dir` is the folder of the executable, with a trailing backslash. */
@@ -294,6 +410,16 @@ __declspec(dllexport) unsigned NierUA_Apply(uint8_t *base, const wchar_t *game_d
         } else {
             result |= R_TALKER << 16;
             log_line("talker   failed to write");
+        }
+    }
+    if (check_group(base, WIDGET_SITES, 1, R_WIDGETS, "widgets", &result)) {
+        if (apply_widgets(base)) {
+            result |= R_WIDGETS;
+            log_line("widgets  applied: speaker names and the save/load difficulty header up to %d bytes",
+                     WIDGET_NODE - 1);
+        } else {
+            result |= R_WIDGETS << 16;
+            log_line("widgets  failed: no memory within 2 GB of the game or write error");
         }
     }
     if (!g_name_first) {

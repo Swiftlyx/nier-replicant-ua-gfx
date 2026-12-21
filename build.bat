@@ -16,7 +16,7 @@ copy /y out\NierReplicantUA.dll out\NierReplicantUA.asi >nul
 copy /y out\NierReplicantUA.dll out\dinput8.dll >nul
 
 rc /nologo /fo out\nier_gfx.res nier_gfx.rc || exit /b 1
-cl /nologo /O2 /LD /W4 /wd4201 /MT /Fo:out\ nier_gfx.c common.c out\nier_gfx.res /Fe:out\NierReplicantGFX.dll /link /DEF:nier_gfx.def /DLL kernel32.lib || exit /b 1
+cl /nologo /O2 /LD /W4 /wd4201 /MT /Fo:out\ nier_gfx.c common.c out\nier_gfx.res /Fe:out\NierReplicantGFX.dll /link /DEF:nier_gfx.def /DLL kernel32.lib user32.lib || exit /b 1
 copy /y out\NierReplicantGFX.dll out\NierReplicantGFX.asi >nul
 copy /y out\NierReplicantGFX.dll out\xinput9_1_0.dll >nul
 

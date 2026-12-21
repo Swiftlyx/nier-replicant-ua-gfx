@@ -12,3 +12,6 @@ EXPORTS
     NierGFX_FreeShader
     NierGFX_HookDevice
     NierGFX_PatchedShaders
+    NierGFX_HookContext
+    NierGFX_Compare
+    NierGFX_ParseKey

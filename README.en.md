@@ -28,7 +28,8 @@ The plugin:
 - enlarges the interface string pool from 256 KB to 1 MB (otherwise parts of the menus stay empty and
   the game crashes on weapon stories);
 - shows the full item name in "Obtained ..." instead of the first ~13 letters;
-- keeps speaker names up to 63 bytes;
+- keeps speaker names and the difficulty header of the save screen up to 63 bytes, without edits to
+  `ui/widget_param`;
 - shows fishing records in centimetres and kilograms;
 - puts the name before the words in Word Edit lines (magic and weapon lists), the order the
   Ukrainian phrases need;
@@ -69,7 +70,26 @@ Settings are in `NierReplicantGFX.ini`, each one described in the file. It lies 
 in the game folder (Standalone), in `LunarTear\mods\NierReplicantGFX` (Lunar Tear) or next to
 `NierReplicantGFX.asi` (ASI). Restart the game after a change.
 
+To compare with the game's own picture, set keys in the `[Compare]` section of the same file, for example
+`All = F6`. Such a key switches fixes off and back on while playing: `All` switches ambient occlusion,
+feedback blur and dither together, `AmbientOcclusion`, `FeedbackBlur` and `Dither` each one alone. The keys
+work while the game window is in front; there are none by default. Supersampling and the 16-bit buffers are
+not switched this way: they change only after a restart.
+
 ### How it looks
+
+Recorded in the game: left, the game's ambient occlusion; right, NierReplicantGFX. The camera moves the same
+way in both halves and supersampling is on in both, so only the shading differs. Click for the full-quality
+video.
+
+[![Ambient occlusion on stairs at the left screen edge](docs/game_stairs.gif)](docs/game_stairs.mp4)
+
+Stairs at the left edge of the screen: the game's shadows between the steps fade there, the plugin's stay.
+
+[![Ambient occlusion on a platform at the right screen edge](docs/game_platform.gif)](docs/game_platform.mp4)
+
+The platform by the door in the bottom right corner: the game's shadow under its edge is cut off near the
+edge of the screen.
 
 A test scene run through the game's real ambient occlusion shader and through the plugin's: not game
 screenshots, but an illustration of what the plugin changes. Left, the game; right, NierReplicantGFX.

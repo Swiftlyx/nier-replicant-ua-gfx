@@ -5,6 +5,8 @@
  *     replacement of the game's AO shader by ao_shader.h, with and without a Strength value;
  *   - the wrapped CreatePixelShader / CreateComputeShader on a WARP Direct3D 11 device, and both AO shaders
  *     run on a synthetic depth map;
+ *   - compare keys: key names, the game's shader kept next to the fixed one and bound in its place on the
+ *     immediate and a deferred context while its group is switched off (the game's AO computed then);
  *   - 10-bit textures and views created at 16 bits;
  *   - supersampling: the patched sites, a run of the render size stub for 1080p, 1440p and 2160p and of the
  *     render size query of the final pass, and the byte patterns NierReplicantFix (Lyall) looks for, with
@@ -46,7 +48,15 @@ typedef uint8_t *(*PatchShader_t)(const uint8_t *, size_t, unsigned, size_t *, i
 typedef void (*FreeShader_t)(uint8_t *);
 typedef int (*HookDevice_t)(void *);
 typedef unsigned (*Patched_t)(void);
+typedef int (*HookContext_t)(void *);
+typedef void (*Compare_t)(int, unsigned);
+typedef unsigned (*ParseKey_t)(const wchar_t *);
 typedef HRESULT(STDMETHODCALLTYPE *CreateShader_t)(void *, const void *, SIZE_T, void *, void **);
+
+/* compare groups of nier_gfx.c */
+#define G_AO       1u
+#define G_FEEDBACK 2u
+#define G_DITHER   4u
 
 static Configure_t configure;
 static Apply_t apply;
@@ -55,6 +65,9 @@ static PatchShader_t patch_shader;
 static FreeShader_t free_shader;
 static HookDevice_t hook_device;
 static Patched_t patched;
+static HookContext_t hook_context;
+static Compare_t compare;
+static ParseKey_t parse_key;
 
 static uint8_t *read_file(const wchar_t *path, size_t *size)
 {
@@ -307,6 +320,119 @@ static void test_ao_run(ID3D11Device *dev, const wchar_t *dir)
     check(contact(off) == 0.0f && contact(dark) > 1.2f * c_own, label);
 }
 
+/* The compute (or pixel) shader bound to `ctx` after binding `shader`. */
+static void *bound_cs(ID3D11DeviceContext *ctx, ID3D11ComputeShader *shader)
+{
+    ID3D11ComputeShader *bound = NULL;
+    ID3D11DeviceContext_CSSetShader(ctx, shader, NULL, 0);
+    ID3D11DeviceContext_CSGetShader(ctx, &bound, NULL, NULL);
+    if (bound)
+        ID3D11ComputeShader_Release(bound);
+    return bound;
+}
+
+static void *bound_ps(ID3D11DeviceContext *ctx, ID3D11PixelShader *shader)
+{
+    ID3D11PixelShader *bound = NULL;
+    ID3D11DeviceContext_PSSetShader(ctx, shader, NULL, 0);
+    ID3D11DeviceContext_PSGetShader(ctx, &bound, NULL, NULL);
+    if (bound)
+        ID3D11PixelShader_Release(bound);
+    return bound;
+}
+
+/* Compare keys: the game's shader is created next to the fixed one and bound in its place while its group
+   is switched off. */
+static void test_compare(ID3D11Device *dev, const wchar_t *dir)
+{
+    static float game[AO_N * AO_N * 2], own[AO_N * AO_N * 2], swapped[AO_N * AO_N * 2], back[AO_N * AO_N * 2];
+    size_t n_ao, n_blur;
+    uint8_t *ao = expected(dir, L"orig", L"gen_ssao_mask_default_c", &n_ao);
+    uint8_t *blur = expected(dir, L"orig", L"pfx_feedback_blur_p", &n_blur);
+    ID3D11DeviceContext *ctx = NULL, *deferred = NULL;
+    ID3D11ComputeShader *fixed = NULL, *plain = NULL;
+    ID3D11PixelShader *blur_fixed = NULL, *blur_alone = NULL;
+    void *other;
+    int ok;
+
+    printf("3c. compare keys\n");
+    check(parse_key(L"F7") == VK_F7 && parse_key(L"f12") == VK_F12 && parse_key(L"F24") == VK_F24 &&
+              parse_key(L"k") == 'K' && parse_key(L"5") == '5' && parse_key(L"pageup") == VK_PRIOR &&
+              parse_key(L"Home") == VK_HOME,
+          "key names: F7, f12, F24, k, 5, pageup, Home");
+    check(!parse_key(L"") && !parse_key(L"F0") && !parse_key(L"F25") && !parse_key(L"F123") && !parse_key(L"Ctrl") &&
+              !parse_key(L"\x0436") && !parse_key(L"F7 "),
+          "not keys: empty, F0, F25, F123, Ctrl, a Cyrillic letter, \"F7 \"");
+    if (!ao || !blur) {
+        check(0, "gen_ssao_mask_default_c and pfx_feedback_blur_p found");
+        free(ao);
+        free(blur);
+        return;
+    }
+
+    ID3D11Device_GetImmediateContext(dev, &ctx);
+    check(hook_context(ctx) == 1 && hook_context(ctx) == 1, "immediate context wrapped (once)");
+    configure(FIX_DEFAULT | FIX_AO_SHADER, 1, 1.0f, 1.0f, 2160);
+
+    compare(0, 0);
+    ok = SUCCEEDED(ID3D11Device_CreatePixelShader(dev, blur, n_blur, NULL, &blur_alone));
+    compare(1, G_FEEDBACK);
+    check(ok && bound_ps(ctx, blur_alone) == blur_alone, "without keys no game shader is kept: fixed blur bound");
+
+    compare(1, 0);
+    ok = SUCCEEDED(ID3D11Device_CreateComputeShader(dev, ao, n_ao, NULL, &fixed)) &&
+         SUCCEEDED(ID3D11Device_CreatePixelShader(dev, blur, n_blur, NULL, &blur_fixed));
+    check(ok, "fixed AO and blur created with keys");
+    if (!ok)
+        goto done;
+    check(bound_cs(ctx, fixed) == fixed && bound_ps(ctx, blur_fixed) == blur_fixed, "all on: fixed shaders bound");
+    compare(1, G_FEEDBACK | G_DITHER);
+    other = bound_ps(ctx, blur_fixed);
+    check(bound_cs(ctx, fixed) == fixed && other && other != blur_fixed,
+          "blur and dither off: fixed AO bound, another blur shader bound");
+    compare(1, G_AO);
+    other = bound_cs(ctx, fixed);
+    check(other && other != fixed && bound_ps(ctx, blur_fixed) == blur_fixed,
+          "AO off: another AO shader bound, fixed blur bound");
+
+    compare(1, 0);
+    configure(0, 1, 1.0f, 1.0f, 2160);
+    ok = SUCCEEDED(ID3D11Device_CreateComputeShader(dev, ao, n_ao, NULL, &plain)) && run_ao(dev, plain, game);
+    configure(FIX_DEFAULT | FIX_AO_SHADER, 1, 1.0f, 1.0f, 2160);
+    ok = ok && run_ao(dev, fixed, own);
+    compare(1, G_AO);
+    ok = ok && run_ao(dev, fixed, swapped);
+    compare(1, 0);
+    ok = ok && run_ao(dev, fixed, back);
+    check(ok, "AO ran: game shader, fixed on, fixed with AO off, fixed back on");
+    check(ok && memcmp(own, game, sizeof game) != 0, "  own AO differs from the game's on the depth map");
+    check(ok && memcmp(swapped, game, sizeof game) == 0, "  AO off: the game's AO is computed");
+    check(ok && memcmp(back, own, sizeof own) == 0, "  AO back on: own AO again");
+
+    compare(1, G_AO);
+    ok = SUCCEEDED(ID3D11Device_CreateDeferredContext(dev, 0, &deferred));
+    other = ok ? bound_cs(deferred, fixed) : NULL;
+    check(ok && other && other != fixed, "deferred context: another AO shader bound while AO is off");
+
+done:
+    compare(0, 0);
+    configure(FIX_DEFAULT, 1, 1.0f, 1.0f, 2160);
+    if (deferred)
+        ID3D11DeviceContext_Release(deferred);
+    if (plain)
+        ID3D11ComputeShader_Release(plain);
+    if (fixed)
+        ID3D11ComputeShader_Release(fixed);
+    if (blur_fixed)
+        ID3D11PixelShader_Release(blur_fixed);
+    if (blur_alone)
+        ID3D11PixelShader_Release(blur_alone);
+    if (ctx)
+        ID3D11DeviceContext_Release(ctx);
+    free(ao);
+    free(blur);
+}
+
 static DXGI_FORMAT texture_format(ID3D11Device *dev, DXGI_FORMAT format, int with_data)
 {
     D3D11_TEXTURE2D_DESC d = {0}, got = {0};
@@ -397,6 +523,7 @@ static void test_device(const wchar_t *dir)
     free(ps);
     free(ps_fixed);
     test_ao_run(dev, dir);
+    test_compare(dev, dir);
     test_precision(dev);
 }
 
@@ -644,7 +771,11 @@ int wmain(int argc, wchar_t **argv)
     free_shader = (FreeShader_t)GetProcAddress(gfx, "NierGFX_FreeShader");
     hook_device = (HookDevice_t)GetProcAddress(gfx, "NierGFX_HookDevice");
     patched = (Patched_t)GetProcAddress(gfx, "NierGFX_PatchedShaders");
-    if (!configure || !apply || !find_import || !patch_shader || !free_shader || !hook_device || !patched) {
+    hook_context = (HookContext_t)GetProcAddress(gfx, "NierGFX_HookContext");
+    compare = (Compare_t)GetProcAddress(gfx, "NierGFX_Compare");
+    parse_key = (ParseKey_t)GetProcAddress(gfx, "NierGFX_ParseKey");
+    if (!configure || !apply || !find_import || !patch_shader || !free_shader || !hook_device || !patched ||
+        !hook_context || !compare || !parse_key) {
         printf("NierReplicantGFX.dll exports missing\n");
         return 2;
     }

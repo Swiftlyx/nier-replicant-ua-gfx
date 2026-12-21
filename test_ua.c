@@ -1,6 +1,7 @@
 /*
  * Offline test of NierReplicantUA.dll: maps the game executable as an image (no game code runs), calls
- * NierUA_Apply on it and checks every site, the pickup stub and pool_init.
+ * NierUA_Apply on it and checks every site, the pickup stub and pool_init. The widget pool size function
+ * (exe+0x8CC80) uses no imports and no globals, so it is run on made-up widget data.
  *
  * Usage: test_ua.exe <game exe>
  */
@@ -88,6 +89,63 @@ static void check_index(uint8_t *base)
     check(memcmp(game_name, "info.arc\0\0\0\0", 12) == 0, "index: \"info.arc\" and the empty prefix at 0xD07731 unchanged");
 }
 
+/* Widget data as the game loads it: one record of `n` text nodes, no children. */
+typedef struct {
+    uint8_t param[0x60];
+    uint8_t root[0x40], record[0x1c];
+    uint32_t names[4][2];
+    uint16_t sizes[4][2];
+    char text[4][32];
+} Widget;
+
+static void put_rel(void *field, const void *target)
+{
+    int32_t d = (int32_t)((const uint8_t *)target - (const uint8_t *)field);
+    memcpy(field, &d, 4);
+}
+
+static void make_widget(Widget *w, int n, const char *const *names, const uint16_t *sizes, int32_t pool)
+{
+    uint8_t *root = w->root;
+    int i;
+    memset(w, 0, sizeof *w);
+    memcpy(w->param + 0x18, &root, sizeof root);
+    memcpy(w->param + 0x54, &pool, 4);
+    *(int32_t *)(w->root + 0x24) = 1;
+    put_rel(w->root + 0x28, w->record);
+    *(int32_t *)(w->record + 0x08) = -1;
+    *(int32_t *)(w->record + 0x0C) = *(int32_t *)(w->record + 0x14) = n;
+    put_rel(w->record + 0x10, w->names);
+    put_rel(w->record + 0x18, w->sizes);
+    for (i = 0; i < n; i++) {
+        strcpy_s(w->text[i], sizeof w->text[i], names[i]);
+        put_rel(&w->names[i][1], w->text[i]);
+        w->sizes[i][0] = sizes[i];
+    }
+}
+
+static void check_widgets(uint8_t *base, int patched)
+{
+    typedef int (*Sum_t)(void *, void *);
+    static const char *const names[] = {"name_txt", "title_txt", "difficulty_title_txt", "name_txt"};
+    static const uint16_t sizes[] = {32, 32, 32, 128};
+    static Widget w;
+    Sum_t sum = (Sum_t)(base + 0x8CC80);
+    int a, b;
+    make_widget(&w, 4, names, sizes, -1);
+    a = sum(NULL, w.param);
+    b = sum(NULL, w.param);
+    if (!patched) {
+        check(a == 224 && b == 224 && w.sizes[0][0] == 32, "widgets, game code: pool 224 bytes, sizes unchanged");
+        return;
+    }
+    check(a == 288 && b == 288, "widgets: pool 288 bytes, the same on the second call");
+    check(w.sizes[0][0] == 64 && w.sizes[2][0] == 64, "widgets: name_txt and difficulty_title_txt 32 -> 64");
+    check(w.sizes[1][0] == 32 && w.sizes[3][0] == 128, "widgets: another node and a larger name_txt unchanged");
+    make_widget(&w, 4, names, sizes, 224);
+    check(sum(NULL, w.param) == 224 && w.sizes[0][0] == 32, "widgets: a widget summed before is left alone");
+}
+
 int wmain(int argc, wchar_t **argv)
 {
     wchar_t dir_with[MAX_PATH], dir_without[MAX_PATH], path[MAX_PATH], temp[MAX_PATH];
@@ -126,10 +184,12 @@ int wmain(int argc, wchar_t **argv)
     check(base != NULL, "image mapped");
     if (!base)
         return 1;
+    check_widgets(base, 0);
     r = apply(base, dir_without);
     printf("  result 0x%x\n", r);
-    check((r & 0xF) == 0xF && !(r & 0x10) && !(r >> 16), "pool, fishing, pickup, talker applied; index not");
+    check((r & 0x4F) == 0x4F && !(r & 0x10) && !(r >> 16), "pool, fishing, pickup, talker, widgets applied; index not");
     check_applied(base);
+    check_widgets(base, 1);
     check(memcmp(base + 0xD07728, "info.arc\0\0\0\0", 12) == 0 && bytes_are(base + 0x8ED281, "4c8d0da0a44100"),
           "index: string and lea unchanged");
     FreeLibrary((HMODULE)base);
@@ -138,7 +198,7 @@ int wmain(int argc, wchar_t **argv)
     base = map_image(argv[1]);
     r = apply(base, dir_with);
     printf("  result 0x%x\n", r);
-    check(r == 0x3F, "all six applied");
+    check(r == 0x7F, "all seven applied");
     check_index(base);
     FreeLibrary((HMODULE)base);
 

@@ -32,11 +32,19 @@
  * (2 * offset + extent) onto the target when the target has the scaled render size. Only the rel32 of that
  * call changes; NierReplicantFix's pattern has wildcards there.
  *
+ * Compare keys ([Compare] in the ini): next to every fixed shader the game's own one is created as well, and
+ * the wrapped PSSetShader / CSSetShader of the device contexts bind the game's shader instead of the fixed one
+ * while a key has switched its group (ambient occlusion, feedback blur, dither) off. Without keys the game's
+ * shaders are not created and the context methods are not wrapped. Supersampling and the 16-bit buffers are
+ * set up when the game starts and are not switched.
+ *
  * Settings: NierReplicantGFX.ini next to the DLL. Log: NierReplicantGFX.log next to the DLL.
  */
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <wctype.h>
 
 #define COBJMACROS
 #include <d3d11.h>
@@ -289,34 +297,204 @@ typedef HRESULT(STDMETHODCALLTYPE *CreateUav_t)(ID3D11Device *, ID3D11Resource *
                                                 ID3D11UnorderedAccessView **);
 typedef HRESULT(STDMETHODCALLTYPE *CreateRtv_t)(ID3D11Device *, ID3D11Resource *, const D3D11_RENDER_TARGET_VIEW_DESC *,
                                                 ID3D11RenderTargetView **);
+typedef HRESULT(STDMETHODCALLTYPE *CreateDeferred_t)(ID3D11Device *, UINT flags, ID3D11DeviceContext **context);
+typedef void(STDMETHODCALLTYPE *SetShader_t)(void *context, void *shader, void *const *instances, UINT count);
 typedef HRESULT(WINAPI *D3D11CreateDevice_t)(void *adapter, int driver, HMODULE software, UINT flags,
                                              const int *levels, UINT n_levels, UINT sdk, void **device,
                                              int *level, void **context);
 
-/* ID3D11Device vtable slots wrapped here */
-enum { H_TEXTURE2D, H_SRV, H_UAV, H_RTV, H_PS, H_CS, N_HOOKS };
-static const int SLOT[N_HOOKS] = {5, 7, 8, 9, 15, 18};
+#define SLOT_OF(iface, method) ((int)(offsetof(iface##Vtbl, method) / sizeof(void *)))
+
+/* ID3D11Device methods wrapped here */
+enum { H_TEXTURE2D, H_SRV, H_UAV, H_RTV, H_PS, H_CS, H_DEFERRED, N_HOOKS };
+static const int SLOT[N_HOOKS] = {
+    SLOT_OF(ID3D11Device, CreateTexture2D),          SLOT_OF(ID3D11Device, CreateShaderResourceView),
+    SLOT_OF(ID3D11Device, CreateUnorderedAccessView), SLOT_OF(ID3D11Device, CreateRenderTargetView),
+    SLOT_OF(ID3D11Device, CreatePixelShader),        SLOT_OF(ID3D11Device, CreateComputeShader),
+    SLOT_OF(ID3D11Device, CreateDeferredContext),
+};
+
+/* ID3D11DeviceContext methods wrapped for the compare keys */
+enum { C_PS, C_CS, N_CTX_HOOKS };
+static const int CTX_SLOT[N_CTX_HOOKS] = {SLOT_OF(ID3D11DeviceContext, PSSetShader),
+                                          SLOT_OF(ID3D11DeviceContext, CSSetShader)};
 
 #define MAX_VTABLES 4
-static struct {
+#define MAX_SLOTS   8
+typedef struct {
     void **vtable;
-    void *original[N_HOOKS];
-} g_vt[MAX_VTABLES];
-static int g_nvt;
+    void *original[MAX_SLOTS];
+} Wrapped;
+
+static Wrapped g_dev[MAX_VTABLES], g_ctx[MAX_VTABLES];
+static volatile LONG g_ndev, g_nctx;
 static CRITICAL_SECTION g_lock;
 static D3D11CreateDevice_t g_create_device;
 
-static void *original(void *device, int hook)
+/* Fix groups that the compare keys switch. */
+#define G_AO       1u
+#define G_FEEDBACK 2u
+#define G_DITHER   4u
+#define G_ALL      7u
+#define N_KEYS     4
+#define MAX_PAIRS  64
+
+static const wchar_t *const KEY_NAMES[N_KEYS] = {L"All", L"AmbientOcclusion", L"FeedbackBlur", L"Dither"};
+static const unsigned KEY_GROUPS[N_KEYS] = {G_ALL, G_AO, G_FEEDBACK, G_DITHER};
+static unsigned g_keys[N_KEYS];      /* virtual-key codes, 0 = no key */
+static int g_compare;                /* keep the game's shaders and wrap the context methods */
+static volatile LONG g_original;     /* groups drawn with the game's shaders */
+static volatile LONG g_paired;       /* bit per SHADER_FIXES entry: game's shader kept at least once */
+static struct {
+    void *fixed, *game;
+    unsigned group;
+} g_pairs[MAX_PAIRS];
+static volatile LONG g_npairs;
+
+/* The method `hook` of `object` from before its vtable was wrapped; NULL when the vtable is not wrapped. */
+static void *method(const Wrapped *list, LONG count, const void *object, int hook)
 {
-    void **vt = *(void ***)device;
-    int i;
-    for (i = 0; i < g_nvt; i++)
-        if (g_vt[i].vtable == vt)
-            return g_vt[i].original[hook];
+    void **vt = *(void ***)object;
+    LONG i;
+    for (i = 0; i < count; i++)
+        if (list[i].vtable == vt)
+            return list[i].original[hook];
     return NULL;
 }
 
+static void *original(void *device, int hook)
+{
+    return method(g_dev, g_ndev, device, hook);
+}
+
+/*
+ * Points the `n` slots of `object`'s vtable at `hooks`, once per vtable. The methods are listed before the
+ * slots are written, so a hook called right after the write finds them. 1 when the vtable is wrapped.
+ */
+static int wrap(Wrapped *list, volatile LONG *count, void *object, const int *slots, void *const *hooks, int n)
+{
+    void **vt = *(void ***)object;
+    int lo = slots[0], hi = slots[0], i, ok = 1;
+    LONG k;
+    DWORD old;
+    EnterCriticalSection(&g_lock);
+    for (k = 0; k < *count; k++)
+        if (list[k].vtable == vt)
+            goto done;
+    if (k == MAX_VTABLES || vt[slots[0]] == hooks[0]) {
+        ok = 0;
+        goto done;
+    }
+    for (i = 1; i < n; i++) {
+        if (slots[i] < lo)
+            lo = slots[i];
+        if (slots[i] > hi)
+            hi = slots[i];
+    }
+    if (!VirtualProtect(&vt[lo], (SIZE_T)(hi - lo + 1) * sizeof(void *), PAGE_READWRITE, &old)) {
+        ok = 0;
+        goto done;
+    }
+    list[k].vtable = vt;
+    for (i = 0; i < n; i++)
+        list[k].original[i] = vt[slots[i]];
+    InterlockedExchange(count, k + 1);
+    for (i = 0; i < n; i++)
+        vt[slots[i]] = hooks[i];
+    VirtualProtect(&vt[lo], (SIZE_T)(hi - lo + 1) * sizeof(void *), old, &old);
+done:
+    LeaveCriticalSection(&g_lock);
+    return ok;
+}
+
 /* --- shaders */
+
+/* Compare group of the SHADER_FIXES entry `index` under `fixes`; 0 when no enabled fix changes it. */
+static unsigned group_of(int index, unsigned fixes)
+{
+    const ShaderFix *s = &SHADER_FIXES[index];
+    unsigned kinds = 0, group = 0;
+    uint32_t i;
+    if (replaced(index, fixes))
+        return G_AO;
+    for (i = 0; i < s->n_edits; i++)
+        kinds |= s->edits[i].kind & fixes;
+    if (kinds & (FIX_AO_PATTERN | FIX_AO_EDGES | FIX_AO_EDGES_SOFT))
+        group |= G_AO;
+    if (kinds & FIX_FEEDBACK)
+        group |= G_FEEDBACK;
+    if (kinds & FIX_DITHER)
+        group |= G_DITHER;
+    return group;
+}
+
+/*
+ * Creates the game's own shader next to `fixed` and pairs them for the compare keys. The pair holds a
+ * reference to both, so the address of `fixed` cannot be reused by another shader.
+ */
+static void keep_game_shader(void *device, CreateShader_t create, const void *code, SIZE_T size, void *linkage,
+                             void *fixed, int index)
+{
+    unsigned group = group_of(index, g_fixes);
+    void *game = NULL;
+    HRESULT hr;
+    LONG n;
+    if (!group || !fixed)
+        return;
+    hr = create(device, code, size, linkage, &game);
+    if (FAILED(hr) || !game) {
+        log_line("compare  %s: game shader not created (0x%08lx), not switched", SHADER_FIXES[index].name,
+                 (unsigned long)hr);
+        return;
+    }
+    EnterCriticalSection(&g_lock);
+    n = g_npairs;
+    if (n < MAX_PAIRS) {
+        IUnknown_AddRef((IUnknown *)fixed);
+        g_pairs[n].fixed = fixed;
+        g_pairs[n].game = game;
+        g_pairs[n].group = group;
+        InterlockedExchange(&g_npairs, n + 1);
+    }
+    LeaveCriticalSection(&g_lock);
+    if (n == MAX_PAIRS) {
+        IUnknown_Release((IUnknown *)game);
+        log_line("compare  %s: %d shader pairs already kept, not switched", SHADER_FIXES[index].name, MAX_PAIRS);
+    } else if (!(InterlockedOr(&g_paired, 1L << index) & (1L << index))) {
+        log_line("compare  %s: game shader kept", SHADER_FIXES[index].name);
+    }
+}
+
+/* The shader to bind for `shader`: the game's own one while a key has switched its group off. */
+static void *compare_swap(void *shader)
+{
+    unsigned off = (unsigned)g_original;
+    LONG n, i;
+    if (!off || !shader)
+        return shader;
+    n = g_npairs;
+    for (i = 0; i < n; i++)
+        if (g_pairs[i].fixed == shader)
+            return g_pairs[i].group & off ? g_pairs[i].game : shader;
+    return shader;
+}
+
+static void STDMETHODCALLTYPE hook_ps_set_shader(void *context, void *shader, void *const *instances, UINT count)
+{
+    ((SetShader_t)method(g_ctx, g_nctx, context, C_PS))(context, compare_swap(shader), instances, count);
+}
+
+static void STDMETHODCALLTYPE hook_cs_set_shader(void *context, void *shader, void *const *instances, UINT count)
+{
+    ((SetShader_t)method(g_ctx, g_nctx, context, C_CS))(context, compare_swap(shader), instances, count);
+}
+
+/* Wraps PSSetShader and CSSetShader of the context (once per vtable) for the compare keys. */
+__declspec(dllexport) int NierGFX_HookContext(void *context)
+{
+    void *hooks[N_CTX_HOOKS] = {(void *)hook_ps_set_shader, (void *)hook_cs_set_shader};
+    return context && wrap(g_ctx, &g_nctx, context, CTX_SLOT, hooks, N_CTX_HOOKS);
+}
 
 static HRESULT create_shader(void *device, const void *code, SIZE_T size, void *linkage, void **shader, int compute)
 {
@@ -337,6 +515,8 @@ static HRESULT create_shader(void *device, const void *code, SIZE_T size, void *
         if (!(InterlockedOr(&g_patched, 1L << index) & (1L << index)))
             log_line(replaced(index, g_fixes) ? "shader   replaced: %s -> NierReplicantGFX AO" : "shader   fixed: %s",
                      SHADER_FIXES[index].name);
+        if (g_compare && shader)
+            keep_game_shader(device, create, code, size, linkage, *shader, index);
     } else {
         log_line("shader   %s rejected by the device (0x%08lx), the original is used", SHADER_FIXES[index].name,
                  (unsigned long)hr);
@@ -454,36 +634,27 @@ static HRESULT STDMETHODCALLTYPE hook_create_rtv(ID3D11Device *device, ID3D11Res
     return create(device, resource, desc, view);
 }
 
-/* Wraps the device's texture, view and shader creation (once per vtable). */
+/* --- deferred contexts get the compare hooks as well */
+
+static HRESULT STDMETHODCALLTYPE hook_create_deferred(ID3D11Device *device, UINT flags, ID3D11DeviceContext **context)
+{
+    CreateDeferred_t create = (CreateDeferred_t)original(device, H_DEFERRED);
+    HRESULT hr;
+    if (!create)
+        return E_FAIL;
+    hr = create(device, flags, context);
+    if (g_compare && SUCCEEDED(hr) && context && *context && !NierGFX_HookContext(*context))
+        log_line("compare  a deferred context could not be wrapped");
+    return hr;
+}
+
+/* Wraps the device's texture, view, shader and deferred context creation (once per vtable). */
 __declspec(dllexport) int NierGFX_HookDevice(void *device)
 {
     void *hooks[N_HOOKS] = {(void *)hook_create_texture2d, (void *)hook_create_srv, (void *)hook_create_uav,
-                            (void *)hook_create_rtv, (void *)hook_create_ps, (void *)hook_create_cs};
-    void **vt = *(void ***)device;
-    int i, ok = 1;
-    DWORD old;
-    EnterCriticalSection(&g_lock);
-    for (i = 0; i < g_nvt; i++)
-        if (g_vt[i].vtable == vt)
-            goto done;
-    if (g_nvt == MAX_VTABLES || vt[SLOT[H_PS]] == hooks[H_PS]) {
-        ok = 0;
-        goto done;
-    }
-    if (!VirtualProtect(&vt[SLOT[0]], (SLOT[N_HOOKS - 1] - SLOT[0] + 1) * sizeof(void *), PAGE_READWRITE, &old)) {
-        ok = 0;
-        goto done;
-    }
-    g_vt[g_nvt].vtable = vt;
-    for (i = 0; i < N_HOOKS; i++) {
-        g_vt[g_nvt].original[i] = vt[SLOT[i]];
-        vt[SLOT[i]] = hooks[i];
-    }
-    VirtualProtect(&vt[SLOT[0]], (SLOT[N_HOOKS - 1] - SLOT[0] + 1) * sizeof(void *), old, &old);
-    g_nvt++;
-done:
-    LeaveCriticalSection(&g_lock);
-    return ok;
+                            (void *)hook_create_rtv, (void *)hook_create_ps, (void *)hook_create_cs,
+                            (void *)hook_create_deferred};
+    return device && wrap(g_dev, &g_ndev, device, SLOT, hooks, N_HOOKS);
 }
 
 __declspec(dllexport) unsigned NierGFX_PatchedShaders(void)
@@ -497,10 +668,19 @@ static HRESULT WINAPI hook_d3d11_create_device(void *adapter, int driver, HMODUL
 {
     HRESULT hr = g_create_device(adapter, driver, software, flags, levels, n_levels, sdk, device, level, context);
     if (SUCCEEDED(hr) && device && *device) {
-        if (NierGFX_HookDevice(*device))
+        if (NierGFX_HookDevice(*device)) {
             log_line("shaders  device created at %u ms, creation methods wrapped", ms_since_start());
-        else
+            if (g_compare) {
+                ID3D11DeviceContext *immediate = NULL;
+                ID3D11Device_GetImmediateContext((ID3D11Device *)*device, &immediate);
+                log_line(NierGFX_HookContext(immediate) ? "compare  shader binding wrapped"
+                                                        : "compare  failed: the context methods could not be wrapped");
+                if (immediate)
+                    ID3D11DeviceContext_Release(immediate);
+            }
+        } else {
             log_line("shaders  device created, but its methods could not be wrapped");
+        }
     }
     return hr;
 }
@@ -748,6 +928,86 @@ __declspec(dllexport) unsigned NierGFX_Apply(uint8_t *base)
     return result;
 }
 
+/*
+ * Compare settings (the plugin reads them from the ini, the test sets them): `enabled` keeps the game's
+ * shaders and wraps the context methods; `original` = groups drawn with the game's shaders.
+ */
+__declspec(dllexport) void NierGFX_Compare(int enabled, unsigned original)
+{
+    g_compare = enabled;
+    InterlockedExchange(&g_original, (LONG)original);
+}
+
+/*
+ * Virtual-key code of a [Compare] key name: F1-F24, a letter, a digit, Insert, Delete, Home, End, PageUp or
+ * PageDown (any case); 0 for anything else.
+ */
+__declspec(dllexport) unsigned NierGFX_ParseKey(const wchar_t *name)
+{
+    static const struct {
+        const wchar_t *name;
+        unsigned vk;
+    } NAMED[] = {
+        {L"Insert", VK_INSERT}, {L"Delete", VK_DELETE}, {L"Home", VK_HOME},
+        {L"End", VK_END},       {L"PageUp", VK_PRIOR},  {L"PageDown", VK_NEXT},
+    };
+    wchar_t c;
+    size_t i;
+    if (!name || !name[0])
+        return 0;
+    c = towupper(name[0]);
+    if (!name[1] && ((c >= L'A' && c <= L'Z') || (c >= L'0' && c <= L'9')))
+        return c;
+    if (c == L'F' && iswdigit(name[1]) && (!name[2] || (iswdigit(name[2]) && !name[3]))) {
+        int n = _wtoi(name + 1);
+        if (n >= 1 && n <= 24)
+            return VK_F1 + (unsigned)n - 1;
+    }
+    for (i = 0; i < sizeof NAMED / sizeof NAMED[0]; i++)
+        if (_wcsicmp(name, NAMED[i].name) == 0)
+            return NAMED[i].vk;
+    return 0;
+}
+
+/* 1 when the foreground window belongs to the game process. */
+static int game_in_front(void)
+{
+    DWORD pid = 0;
+    HWND window = GetForegroundWindow();
+    if (window)
+        GetWindowThreadProcessId(window, &pid);
+    return pid == GetCurrentProcessId();
+}
+
+/* The key `key` switches its groups: to the game's shaders when any of them is fixed, else back. */
+static void switch_groups(int key)
+{
+    static const char *const WHAT[N_KEYS] = {"all fixes", "ambient occlusion", "feedback blur", "dither"};
+    unsigned groups = KEY_GROUPS[key], was = (unsigned)g_original, now;
+    now = (was & groups) == groups ? was & ~groups : was | groups;
+    InterlockedExchange(&g_original, (LONG)now);
+    log_line("compare  %s: %s", WHAT[key], now & groups ? "game" : "NierReplicantGFX");
+}
+
+/* Polls the [Compare] keys while the game window is in front; a key acts once per press. */
+static DWORD WINAPI compare_keys(void *unused)
+{
+    int down[N_KEYS] = {0}, i;
+    (void)unused;
+    for (;;) {
+        Sleep(20);
+        for (i = 0; i < N_KEYS; i++) {
+            int now;
+            if (!g_keys[i])
+                continue;
+            now = (GetAsyncKeyState((int)g_keys[i]) & 0x8000) != 0;
+            if (now && !down[i] && game_in_front())
+                switch_groups(i);
+            down[i] = now;
+        }
+    }
+}
+
 /* Lunar Tear calls this after loading the DLL; everything is done in DllMain already. */
 __declspec(dllexport) void LunarTearPluginInit(const void *api, void *handle)
 {
@@ -773,9 +1033,9 @@ static float read_float(const wchar_t *path, const wchar_t *section, const wchar
 
 static void read_config(const wchar_t *dir)
 {
-    wchar_t path[MAX_PATH];
+    wchar_t path[MAX_PATH], value[32];
     unsigned fixes = 0;
-    int edges;
+    int edges, i;
     swprintf(path, MAX_PATH, L"%ls%ls", dir, CONFIG_NAME);
     if (GetPrivateProfileIntW(L"AmbientOcclusion", L"Shader", 1, path))
         fixes |= FIX_AO_SHADER;
@@ -795,11 +1055,24 @@ static void read_config(const wchar_t *dir)
     g_high_precision = (int)GetPrivateProfileIntW(L"PostProcess", L"HighPrecision", 1, path);
     g_render_scale = read_float(path, L"Supersampling", L"RenderScale", L"1.0", 1.0f, SCALE_MAX, 1.0f);
     g_max_height = (int)GetPrivateProfileIntW(L"Supersampling", L"MaxRenderHeight", 2160, path);
+    g_compare = 0;
+    for (i = 0; i < N_KEYS; i++) {
+        GetPrivateProfileStringW(L"Compare", KEY_NAMES[i], L"", value, 32, path);
+        g_keys[i] = NierGFX_ParseKey(value);
+        if (g_keys[i]) {
+            g_compare = 1;
+            log_line("compare  %ls = %ls", KEY_NAMES[i], value);
+        } else if (value[0]) {
+            log_line("config   %ls = %ls is not a key name, ignored", KEY_NAMES[i], value);
+        }
+    }
 }
 
 static void attach(HINSTANCE self)
 {
     wchar_t dll_dir[MAX_PATH];
+    unsigned result;
+    HANDLE thread;
     InitializeCriticalSection(&g_lock);
     module_dir(self, dll_dir, MAX_PATH);
     swprintf(g_log_path, MAX_PATH, L"%ls%ls", dll_dir, LOG_NAME);
@@ -816,7 +1089,19 @@ static void attach(HINSTANCE self)
         log_line("host is not NieR Replicant ver.1.22474487139 (Steam): nothing patched");
         return;
     }
-    NierGFX_Apply((uint8_t *)GetModuleHandleW(NULL));
+    result = NierGFX_Apply((uint8_t *)GetModuleHandleW(NULL));
+    if (!g_compare)
+        return;
+    if (!(result & R_DEVICE)) {
+        g_compare = 0;
+        log_line("compare  off: shader creation is not wrapped");
+        return;
+    }
+    thread = CreateThread(NULL, 0, compare_keys, NULL, 0, NULL);
+    if (thread)
+        CloseHandle(thread);
+    else
+        log_line("compare  off: the key thread could not be started");
 }
 
 BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved)
